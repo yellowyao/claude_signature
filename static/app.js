@@ -47,7 +47,7 @@ const UiIcon = {
 /* ------------------------------------------------------------------ verdict vocabulary */
 const VERDICTS = {
   pass: { label: '通过', icon: 'shieldCheck', desc: '回放未发现签名异常；中转站回放不是官方直连校验' },
-  forged: { label: '掺假', icon: 'shieldX', desc: '检测上游返回 HTTP 400，或检测到签名或模型绑定不符' },
+  forged: { label: '掺假', icon: 'shieldX', desc: '上游明确报告思考块或其签名无效，或检测到模型绑定不符' },
   reused: { label: '签名复用', icon: 'refresh', desc: '中转站回答“不是”，按检测规则判为签名复用' },
   suspicious: { label: '可疑', icon: 'alert', desc: '上下文绑定或 thinking 块处理存在异常' },
   undetectable: { label: '无法检测', icon: 'minus', desc: '缺少 thinking、签名或必要的回放诊断' },

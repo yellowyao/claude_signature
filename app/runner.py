@@ -55,8 +55,8 @@ def _replay_summary(rep: dict, verdict: str, reason: str) -> dict:
 
 
 def _relay_failure(result: dict) -> tuple[str, str]:
-    if result.get("status") == 400:
-        return "forged", "relay_http_400"
+    if checker.thinking_block_400_reason(result) == "forged":
+        return "forged", "relay_forged"
     reason = result["kind"]
     return {"relay_error": "error", "thinking_unrelated": "reused"}.get(reason, "undetectable"), reason
 

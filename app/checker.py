@@ -8,6 +8,7 @@ plus the thinking-binding-controls beta so the response reports dropped blocks a
 
 import base64
 import random
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -403,9 +404,9 @@ REASONS = {
     "verified": "官方成功解密并校验签名，模型与上下文一致",
     "org_binding": "签名真实（官方可解密），来自其他账号；该模型有账号绑定，属正常",
     "no_diagnostics": "官方未拒绝签名，但响应里没有诊断字段，无法进一步核对模型与上下文",
-    "forged": "官方拒绝了签名：签名是伪造或被篡改的",
-    "http_400": "官方返回 HTTP 400，按检测规则判为掺假；原始报错见请求日志",
-    "relay_http_400": "中转站返回 HTTP 400，按检测规则判为掺假；原始报错见请求日志",
+    "forged": "官方明确报告思考块或其签名无效",
+    "http_400": "历史规则：官方返回 HTTP 400 即记为掺假；原始报错见请求日志",
+    "relay_http_400": "历史规则：中转站返回 HTTP 400 即记为掺假；原始报错见请求日志",
     "model_mismatch": "签名真实，但不是声称的模型生成的，判为掺假（模型替换/降级）",
     "prefix_mismatch": "签名真实，但中转站改动了上下文（如注入 system prompt，常见于订阅号反代）",
     "unknown_transformation": "官方丢弃了该 thinking 块，原因未知",
@@ -416,7 +417,7 @@ REASONS = {
     "relay_verified": "回放中转站报告未丢弃 thinking 块，未经官方直连校验",
     "relay_org_binding": "回放中转站报告账号绑定不一致，未经官方直连校验",
     "relay_no_diagnostics": "回放中转站接受了请求，但未返回签名诊断，无法确认签名有效",
-    "relay_forged": "回放中转站返回签名无效，未经官方直连校验",
+    "relay_forged": "中转站明确报告思考块或其签名无效，未经官方直连校验",
     "relay_model_mismatch": "回放中转站报告模型绑定不一致，可能存在替换或降级",
     "relay_prefix_mismatch": "回放中转站报告上下文不一致，可能改动了请求前缀",
     "relay_unknown_transformation": "回放中转站报告丢弃了 thinking 块，原因未知",
@@ -428,14 +429,30 @@ REASONS = {
 }
 
 
+def thinking_block_400_reason(result: dict) -> str | None:
+    if result.get("status") != 400:
+        return None
+    detail = (result.get("error") or "").lower().replace("`", "").replace("redacted_thinking", "thinking").strip()
+    # 对话绑定不一致不等于伪造；不能仅凭报错中出现 thinking 或 signature 就判掺假。
+    if "thinking block" in detail and "different conversation" in detail:
+        return "prefix_mismatch"
+    if re.search(r"\binvalid signature in (?:a |the )?thinking block\b"
+                 r"|\binvalid thinking (?:block )?signature\b"
+                 r"|\bthinking (?:block )?signature (?:is invalid|verification failed)\b"
+                 r"|\b(?:invalid thinking block|thinking block is invalid)(?:[.:]|$)", detail):
+        return "forged"
+    return None
+
+
 def classify_replay(rep: dict, paths: list[str]) -> tuple[str, str]:
     """Return (verdict, reason_code)."""
     if rep.get("status") == 400:
-        # 状态码决定结论；仅在上游明确报签名无效时沿用更具体的原因。
-        detail = (rep.get("error") or "").lower()
-        if "invalid signature in thinking block" in detail and "different conversation" not in detail:
+        reason = thinking_block_400_reason(rep)
+        if reason == "forged":
             return "forged", "forged"
-        return "forged", "http_400"
+        if reason == "prefix_mismatch":
+            return "pass", reason
+        return "error", "replay_error"
     if not rep["ok"]:
         return "error", "official_error"
 

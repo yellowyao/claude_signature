@@ -177,8 +177,8 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
                 with mock_upstream(lambda request: responses.pop(0)):
                     await runner._run_task(task_id)
                 record = json.loads(main.export_record(record_id).body)
-                reason = "http_400" if stage == "replay" else "relay_http_400"
-                self.assertEqual((record["verdict"], record["reason"]), ("forged", reason))
+                reason = "replay_error" if stage == "replay" else "relay_error"
+                self.assertEqual((record["verdict"], record["reason"]), ("error", reason))
                 logs = record["relay_requests"] + record["official_requests"]
                 self.assertEqual(len(logs), len(preceding) + 1)
                 log = logs[-1]
@@ -190,8 +190,24 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret", log["response_headers"])
                 self.assertEqual(log["response_body"], "unsupported effort")
 
+    def test_http_400_requires_explicit_invalid_thinking_evidence(self):
+        for detail, expected in [
+            ("messages.1.content.0: Invalid `signature` in `thinking` block", "forged"),
+            ("Invalid redacted_thinking block", "forged"),
+            ("thinking block signature verification failed", "forged"),
+            ("Invalid request signature", "error"),
+            ("Invalid thinking block configuration: unsupported effort", "error"),
+            ("", "error"),
+        ]:
+            with self.subTest(detail=detail):
+                result = {"ok": False, "status": 400, "error": detail, "kind": "relay_error"}
+                self.assertEqual(checker.classify_replay(result, [])[0], expected)
+                self.assertEqual(checker.classify_relay_replay(result, [])[0], expected)
+                self.assertEqual(runner._relay_failure(result)[0], expected)
+
         error = {"ok": False, "status": 400, "error": "Invalid signature in thinking block: different conversation"}
-        self.assertEqual(checker.classify_relay_replay(error, []), ("forged", "relay_http_400"))
+        self.assertEqual(checker.classify_replay(error, []), ("pass", "prefix_mismatch"))
+        self.assertEqual(checker.classify_relay_replay(error, []), ("pass", "relay_prefix_mismatch"))
         self.assertEqual(checker.classify_replay({**error, "status": 403}, []), ("error", "official_error"))
 
     async def test_stream_log_preserves_compressed_sse_without_eager_read(self):
