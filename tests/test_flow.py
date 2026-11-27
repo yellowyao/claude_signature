@@ -1,9 +1,15 @@
+import gzip
+import json
+import os
+import re
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+import httpx2
 
 from app import checker, db, main, runner
 from app.catalog import cost_of
@@ -13,12 +19,16 @@ MODEL = "claude-opus-5-5"
 USAGE = {"input_tokens": 100, "output_tokens": 10}
 ASSISTANT = [
     {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
-    {"type": "text", "text": "计算结果是 8，验证编号 TEST。"},
+    {"type": "text", "text": "钥匙在蓝盒里，验证编号 TEST。"},
 ]
 
 
 def message(content: list[dict], stop_reason: str = "end_turn") -> dict:
     return {"id": "msg_test", "model": MODEL, "content": content, "usage": USAGE, "stop_reason": stop_reason}
+
+
+def mock_upstream(handler):
+    return patch.object(checker, "DefaultAsyncHttpxClient", side_effect=lambda **opts: httpx2.AsyncClient(transport=httpx2.MockTransport(handler), **opts))
 
 
 class FlowTests(unittest.IsolatedAsyncioTestCase):
@@ -75,6 +85,143 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["cost_relay"], round(cost_of(MODEL, USAGE) * 2, 6))
         self.assertEqual(record["cost_official"], round(cost_of(MODEL, USAGE), 6))
         self.assertEqual(record["negative"], {})
+
+    async def test_sonnet_5_official_replay_uses_canonical_model(self):
+        model = "claude-sonnet-5"
+        source = main.create_relay(main.RelayIn(name="source", base_url="https://source.invalid", api_key="test", model_map={model: "sonnet-5"}))
+        key = main.create_key(main.KeyIn(name="official", api_key="test"))
+        body = main.TaskIn(relay_ids=[source["id"]], models=[model], official_key_id=key["id"])
+        with patch.object(runner, "start"):
+            task_id = (await main.create_task(body))["id"]
+
+        replies = [({**message(content), "model": "sonnet-5"}, None) for content in (ASSISTANT, [{"type": "text", "text": "是"}])]
+        with patch.object(checker, "_call_relay", side_effect=replies) as relay, patch.object(checker, "replay", return_value={"ok": True, "input_transformations": [], "usage": USAGE}) as replay:
+            await runner._run_task(task_id)
+        self.assertEqual([call.args[1]["model"] for call in relay.await_args_list], ["sonnet-5", "sonnet-5"])
+        replay.assert_awaited_once()
+        self.assertEqual(replay.await_args.args[1], model)
+        record = main.get_task(task_id)["records"][0]
+        self.assertEqual(record["verdict"], "pass")
+        self.assertEqual(record["cost_official"], 0.0003)
+
+    def test_fable_5_2_catalog_and_pricing(self):
+        model = "claude-fable-5-2"
+        self.assertIn(model, [entry["id"] for entry in main.meta()["models"]])
+        usage = {
+            "input_tokens": 1000, "output_tokens": 1000, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 2000,
+            "cache_creation": {"ephemeral_5m_input_tokens": 1000, "ephemeral_1h_input_tokens": 1000},
+        }
+        self.assertEqual(cost_of(model, usage), 0.0742)
+
+    async def test_relay_replay_routes_to_selected_station_without_official_key(self):
+        source = main.create_relay(main.RelayIn(name="source", base_url="https://source.invalid", api_key="source-test"))
+        target = main.create_relay(main.RelayIn(name="target", base_url="https://target.invalid/v1", api_key="target-test",
+                                                auth_mode="bearer", model_map={MODEL: "mapped-model"}))
+        requests = []
+        responses = iter([message(ASSISTANT), message([{"type": "text", "text": "是"}]), message([])])
+
+        def handle(request):
+            requests.append(request)
+            return httpx2.Response(200, json=next(responses))
+
+        body = main.TaskIn(relay_ids=[source["id"]], models=[MODEL], replay_mode="relay", replay_relay_id=target["id"])
+        with patch.object(runner, "start") as start:
+            task_id = (await main.create_task(body))["id"]
+        start.assert_called_once_with(task_id)
+        with mock_upstream(handle), patch.object(checker, "official_client") as official, patch.dict(os.environ, {"ANTHROPIC_API_KEY": "official-test"}):
+            await runner._run_task(task_id)
+        official.assert_not_called()
+
+        self.assertEqual([request.url.host for request in requests], ["source.invalid", "source.invalid", "target.invalid"])
+        replay_request = requests[-1]
+        self.assertEqual(replay_request.url.path, "/v1/messages")
+        self.assertEqual(replay_request.headers["authorization"], "Bearer target-test")
+        self.assertNotIn("x-api-key", replay_request.headers)
+        self.assertIn(checker.BINDING_BETA, replay_request.headers["anthropic-beta"])
+        payload = json.loads(replay_request.content)
+        self.assertEqual(payload["model"], "mapped-model")
+        self.assertEqual(payload["messages"][1]["content"], ASSISTANT)
+
+        task = main.get_task(task_id)
+        self.assertIsNone(task["official_key_id"])
+        record = main.get_record(task["records"][0]["id"])
+        self.assertEqual(record["task"]["replay_relay_name"], "target")
+        self.assertEqual(record["official_requests"], [])
+        self.assertEqual([log["stage"] for log in record["relay_requests"]], ["mint", "relevance", "replay"])
+        log = record["relay_requests"][-1]
+        self.assertEqual(log["request_body"], replay_request.content.decode())
+        self.assertIn("authorization: [REDACTED]", log["request_headers"])
+        self.assertNotIn("target-test", log["request_headers"])
+        self.assertEqual(json.loads(log["response_body"]), message([]))
+        self.assertEqual((record["verdict"], record["reason"]), ("undetectable", "relay_no_diagnostics"))
+        self.assertEqual(record["cost_official"], 0)
+        self.assertEqual(record["cost_relay"], round(cost_of(MODEL, USAGE) * 3, 6))
+
+    def test_relay_replay_labels_reported_diagnostics_as_relay_evidence(self):
+        for trans, expected in [
+            ([], ("pass", "relay_verified")),
+            ([{"reason": "unknown_reason"}], ("pass", "relay_unknown_transformation")),
+            ([{"reason": "prefix_binding_mismatch"}], ("pass", "relay_prefix_mismatch")),
+            ([{"reason": "model_binding_mismatch"}], ("forged", "relay_model_mismatch")),
+        ]:
+            with self.subTest(trans=trans):
+                self.assertEqual(checker.classify_relay_replay({"ok": True, "input_transformations": trans}, []), expected)
+
+    async def test_http_400_stops_each_detection_stage_and_exports_logs(self):
+        for stage, preceding in [("mint", []), ("relevance", [ASSISTANT]), ("replay", [ASSISTANT, [{"type": "text", "text": "是"}]])]:
+            with self.subTest(stage=stage):
+                responses = [httpx2.Response(200, json=message(content)) for content in preceding]
+                responses.append(httpx2.Response(400, text="unsupported effort", headers=[("set-cookie", "secret"), ("x-should-retry", "true"), ("x-trace", "a"), ("x-trace", "b")]))
+                task_id, record_id = self.create_task()
+                with mock_upstream(lambda request: responses.pop(0)):
+                    await runner._run_task(task_id)
+                record = json.loads(main.export_record(record_id).body)
+                reason = "http_400" if stage == "replay" else "relay_http_400"
+                self.assertEqual((record["verdict"], record["reason"]), ("forged", reason))
+                logs = record["relay_requests"] + record["official_requests"]
+                self.assertEqual(len(logs), len(preceding) + 1)
+                log = logs[-1]
+                self.assertEqual((log["stage"], log["record_id"], log["round_idx"], log["status_code"]), (stage, record_id, 0, 400))
+                self.assertEqual(json.loads(log["request_body"])["model"], MODEL)
+                self.assertIn("x-api-key: [REDACTED]", log["request_headers"])
+                self.assertIn("x-trace: a\nx-trace: b", log["response_headers"])
+                self.assertIn("set-cookie: [REDACTED]", log["response_headers"])
+                self.assertNotIn("secret", log["response_headers"])
+                self.assertEqual(log["response_body"], "unsupported effort")
+
+        error = {"ok": False, "status": 400, "error": "Invalid signature in thinking block: different conversation"}
+        self.assertEqual(checker.classify_relay_replay(error, []), ("forged", "relay_http_400"))
+        self.assertEqual(checker.classify_replay({**error, "status": 403}, []), ("error", "official_error"))
+
+    async def test_stream_log_preserves_compressed_sse_without_eager_read(self):
+        events = "event: ping\ndata: {}\n\n"
+        payload = gzip.compress(events.encode())
+
+        class EventStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield payload[:10]
+                yield payload[10:]
+
+        def handle(request):
+            return httpx2.Response(200, headers={"content-type": "text/event-stream", "content-encoding": "gzip"}, stream=EventStream())
+
+        with mock_upstream(handle):
+            async with checker._logging_client("relay_requests", {"relay_id": 1}, None) as client:
+                async with client.stream("GET", "https://relay.invalid") as response:
+                    self.assertIsNone(db.one("SELECT response_body FROM relay_requests")["response_body"])
+                    self.assertEqual(await response.aread(), events.encode())
+        self.assertEqual(db.one("SELECT response_body FROM relay_requests")["response_body"], events)
+
+    async def test_key_test_logs_each_retry_and_empty_get_body(self):
+        key = main.create_key(main.KeyIn(name="test", api_key="test-secret"))
+        replies = iter([httpx2.Response(503, text="busy", headers={"retry-after-ms": "1"}), httpx2.Response(200, json={"data": []})])
+        with mock_upstream(lambda request: next(replies)):
+            result = await main.test_key(key["id"])
+        self.assertTrue(result["ok"])
+        self.assertEqual([log["status_code"] for log in result["requests"]], [503, 200])
+        self.assertEqual(result["requests"][0]["request_body"], "")
+        self.assertEqual(result["requests"][0]["response_body"], "busy")
 
     async def test_reasoning_extraction_refusal_runs_replay_and_preserves_followup(self):
         for stream in (False, True):
@@ -199,6 +346,15 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tool_choice", params)
         self.assertEqual(params["messages"][-1]["content"], checker.RELEVANCE_QUESTION)
 
+    def test_challenge_clues_have_one_solution(self):
+        challenge = checker.new_challenge()
+        clues = re.findall(r"^(.+盒)：钥匙(不?)在(.+盒)里。$", challenge["prompt"], re.MULTILINE)
+        boxes = {box for box, _, _ in clues}
+        self.assertEqual(len(clues), 4)
+        self.assertEqual(len(boxes), 4)
+        solutions = [box for box in boxes if sum((target == box) != bool(negated) for _, negated, target in clues) == 1]
+        self.assertEqual(solutions, [challenge["expected"]])
+
     async def test_all_stages_use_normal_conversation_without_tools(self):
         call_relay = AsyncMock(side_effect=[
             (message(ASSISTANT), "req_mint"),
@@ -215,6 +371,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(relevance["ok"])
         self.assertTrue(replayed["ok"])
         requests = [call.args[1] for call in call_relay.await_args_list] + [create.await_args.kwargs]
+        self.assertEqual([params["output_config"]["effort"] for params in requests], ["xhigh", "xhigh", "low"])
         for params in requests:
             self.assertNotIn("tools", params)
             self.assertNotIn("tool_choice", params)
@@ -242,10 +399,12 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_migrates_only_exact_old_builtin_system(self):
         old_system = [{"type": "text", "text": "You are a precise calculator. Work the problem out carefully, then report the final result by calling the submit_answer tool."}]
+        calculator_system = [{"type": "text", "text": "You are a precise calculator. Work the problem out carefully, then report the final result and the verification nonce in plain text."}]
         custom = [{"type": "text", "text": "Keep my custom instructions."}]
         old_with_metadata = [{**old_system[0], "cache_control": {"type": "ephemeral"}}]
         cases = [
             ("old_default", old_system, checker.DEFAULT_SYSTEM, True),
+            ("calculator_default", calculator_system, checker.DEFAULT_SYSTEM, True),
             ("absent", None, checker.DEFAULT_SYSTEM, False),
             ("custom", custom, custom, False),
             ("old_with_metadata", old_with_metadata, old_with_metadata, False),
@@ -268,13 +427,18 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MigrationTests(unittest.TestCase):
-    def test_old_database_adds_empty_relevance_without_losing_records(self):
+    def test_old_database_adds_relevance_and_replay_source_without_losing_records(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "signature.db"
             old_schema = db.SCHEMA.replace("    relevance TEXT NOT NULL DEFAULT '{}',\n", "")
+            old_schema = "\n".join(line for line in old_schema.splitlines() if not line.startswith("    replay_"))
+            old_schema = old_schema.replace("response_body TEXT,\n    request_headers TEXT,\n    response_headers TEXT", "response_body TEXT", 1)
             with sqlite3.connect(path) as connection:
                 connection.executescript(old_schema)
+                connection.execute("INSERT INTO tasks (created_at, status, official_key_name, rounds, stream_mode, models, relay_ids) "
+                                   "VALUES (0, 'done', 'legacy', 1, 'default', '[]', '[]')")
                 connection.execute("INSERT INTO rounds (record_id, idx, verdict, mint) VALUES (1, 0, 'pass', ?)", ('{"ok": true}',))
+                connection.execute("INSERT INTO official_requests (created_at, official_key_id, method, url, request_body) VALUES (0, 1, 'GET', 'old', '')")
             with patch.object(db, "DATA_DIR", Path(directory)), patch.object(db, "DB_PATH", path), patch.object(db, "_conn", None):
                 db.init()
                 try:
@@ -282,6 +446,11 @@ class MigrationTests(unittest.TestCase):
                     self.assertEqual(row["verdict"], "pass")
                     self.assertEqual(row["mint"], {"ok": True})
                     self.assertEqual(row["relevance"], {})
+                    task = db.one("SELECT * FROM tasks WHERE id = 1")
+                    self.assertEqual((task["replay_mode"], task["official_key_name"]), ("official", "legacy"))
+                    self.assertIsNone(task["replay_relay_id"])
+                    log = db.one("SELECT * FROM official_requests WHERE id = 1")
+                    self.assertEqual((log["request_body"], log["request_headers"], log["response_headers"]), ("", None, None))
                 finally:
                     db._conn.close()
 

@@ -31,22 +31,6 @@ CREATE TABLE IF NOT EXISTS official_keys (
     note TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
-CREATE TABLE IF NOT EXISTS official_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    created_at REAL NOT NULL,
-    official_key_id INTEGER NOT NULL,
-    task_id INTEGER,
-    method TEXT NOT NULL,
-    url TEXT NOT NULL,
-    request_body TEXT NOT NULL,
-    record_id INTEGER,
-    model TEXT,
-    stage TEXT,
-    round_idx INTEGER,
-    status_code INTEGER,
-    response_request_id TEXT,
-    response_body TEXT
-);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -58,6 +42,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL,
     official_key_id INTEGER,
     official_key_name TEXT NOT NULL DEFAULT '',
+    replay_mode TEXT NOT NULL DEFAULT 'official',
+    replay_relay_id INTEGER,
+    replay_relay_name TEXT NOT NULL DEFAULT '',
     rounds INTEGER NOT NULL,
     stream_mode TEXT NOT NULL,
     models TEXT NOT NULL,
@@ -111,6 +98,29 @@ CREATE INDEX IF NOT EXISTS idx_rounds_record ON rounds(record_id);
 CREATE INDEX IF NOT EXISTS idx_controls_task ON controls(task_id);
 """
 
+for table, owner in (("official_requests", "official_key_id"), ("relay_requests", "relay_id")):
+    SCHEMA += f"""
+CREATE TABLE IF NOT EXISTS {table} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    {owner} INTEGER NOT NULL,
+    task_id INTEGER,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    request_body TEXT NOT NULL,
+    record_id INTEGER,
+    model TEXT,
+    stage TEXT,
+    round_idx INTEGER,
+    status_code INTEGER,
+    response_request_id TEXT,
+    response_body TEXT,
+    request_headers TEXT,
+    response_headers TEXT
+);
+"""
+SCHEMA += "CREATE INDEX IF NOT EXISTS idx_relay_requests_record ON relay_requests(record_id);"
+
 JSON_FIELDS = {"model_map", "models", "relay_ids", "detail", "negative", "mint", "relevance", "replay", "heuristics"}
 
 _lock = threading.RLock()
@@ -129,10 +139,17 @@ def init() -> None:
     round_columns = {row["name"] for row in _conn.execute("PRAGMA table_info(rounds)")}
     if "relevance" not in round_columns:
         _conn.execute("ALTER TABLE rounds ADD COLUMN relevance TEXT NOT NULL DEFAULT '{}'")
+    # 旧任务没有回放来源字段，默认保留为官方回放。
+    task_columns = {row["name"] for row in _conn.execute("PRAGMA table_info(tasks)")}
+    for name, kind in {"replay_mode": "TEXT NOT NULL DEFAULT 'official'", "replay_relay_id": "INTEGER",
+                       "replay_relay_name": "TEXT NOT NULL DEFAULT ''"}.items():
+        if name not in task_columns:
+            _conn.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
     # 兼容已保存请求体的旧数据库，原有请求日志保持不变。
     columns = {row["name"] for row in _conn.execute("PRAGMA table_info(official_requests)")}
     for name, kind in {"record_id": "INTEGER", "model": "TEXT", "stage": "TEXT", "round_idx": "INTEGER",
-                       "status_code": "INTEGER", "response_request_id": "TEXT", "response_body": "TEXT"}.items():
+                       "status_code": "INTEGER", "response_request_id": "TEXT", "response_body": "TEXT",
+                       "request_headers": "TEXT", "response_headers": "TEXT"}.items():
         if name not in columns:
             _conn.execute(f"ALTER TABLE official_requests ADD COLUMN {name} {kind}")
     _conn.execute("CREATE INDEX IF NOT EXISTS idx_official_requests_task_model ON official_requests(task_id, model)")

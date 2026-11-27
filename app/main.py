@@ -20,10 +20,16 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init()
-    # 仅迁移曾保存的旧默认提示，避免普通对话仍被要求调用工具。
-    old_system = [{"type": "text", "text": "You are a precise calculator. Work the problem out carefully, then report the final result by calling the submit_answer tool."}]
-    if db.get_setting("system", None) == old_system:
+    # 仅迁移完整匹配的两版内置计算题提示，保留自定义文本和缓存设置。
+    old_systems = (
+        [{"type": "text", "text": "You are a precise calculator. Work the problem out carefully, then report the final result by calling the submit_answer tool."}],
+        [{"type": "text", "text": "You are a precise calculator. Work the problem out carefully, then report the final result and the verification nonce in plain text."}],
+    )
+    if db.get_setting("system", None) in old_systems:
         db.set_setting("system", checker.DEFAULT_SYSTEM)
+    # 旧版曾把部分真实签名回放结果记为可疑，当前规则统一按通过处理。
+    db.execute("UPDATE records SET verdict = 'pass' WHERE verdict = 'suspicious'")
+    db.execute("UPDATE rounds SET verdict = 'pass' WHERE verdict = 'suspicious'")
     runner.recover_interrupted()
     yield
 
@@ -153,10 +159,18 @@ class RelayTestIn(BaseModel):
     model: str | None = None
 
 
+def _test_logs(table: str, ids: list[int]) -> list[dict]:
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    return db.query(f"SELECT * FROM {table} WHERE id IN ({placeholders}) ORDER BY id", ids)
+
+
 @app.post("/api/relays/{rid}/test")
 async def test_relay(rid: int, body: RelayTestIn):
     relay = _get_relay(rid)
-    client = checker.relay_client(relay)
+    log_ids = []
+    client = checker.relay_client(relay, log_ids=log_ids)
     out: dict = {"base_url": checker.normalize_base_url(relay["base_url"])}
     try:
         try:
@@ -178,6 +192,7 @@ async def test_relay(rid: int, body: RelayTestIn):
                 out["message"] = {"ok": False, "error": checker._error_text(e)}
     finally:
         await client.close()
+    out["requests"] = _test_logs("relay_requests", log_ids)
     return out
 
 
@@ -251,15 +266,17 @@ def delete_key(kid: int):
 @app.post("/api/keys/{kid}/test")
 async def test_key(kid: int):
     k = _get_key(kid)
-    client = checker.official_client(k["api_key"], k["id"])
+    log_ids = []
+    client = checker.official_client(k["api_key"], k["id"], log_ids=log_ids)
     try:
         page = await client.models.list(limit=100)
         ids = {m.id for m in page.data}
-        return {"ok": True, "available": {mid: mid in ids for mid in MODEL_IDS}}
+        result = {"ok": True, "available": {mid: mid in ids for mid in MODEL_IDS}}
     except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": checker._error_text(e)}
+        result = {"ok": False, "error": checker._error_text(e)}
     finally:
         await client.close()
+    return {**result, "requests": _test_logs("official_requests", log_ids)}
 
 
 # ---------------------------------------------------------------- tasks
@@ -270,7 +287,9 @@ class TaskIn(BaseModel):
     models: list[str] = Field(min_length=1)
     rounds: int = Field(default=1, ge=1, le=10)
     stream_mode: str = Field(default="default", pattern="^(default|stream|nonstream)$")
-    official_key_id: int
+    replay_mode: Literal["official", "relay"] = "official"
+    official_key_id: int | None = None
+    replay_relay_id: int | None = None
 
 
 @app.post("/api/tasks")
@@ -278,11 +297,21 @@ async def create_task(body: TaskIn):
     models = [m for m in MODEL_IDS if m in body.models]
     if not models:
         raise HTTPException(400, "请选择至少一个模型")
-    key = _get_key(body.official_key_id)
+    replay_target = {"replay_mode": body.replay_mode}
+    if body.replay_mode == "official":
+        if body.official_key_id is None:
+            raise HTTPException(400, "请选择官方 Key")
+        key = _get_key(body.official_key_id)
+        replay_target.update(official_key_id=key["id"], official_key_name=key["name"])
+    else:
+        if body.replay_relay_id is None:
+            raise HTTPException(400, "请选择回放中转站")
+        replay_relay = _get_relay(body.replay_relay_id)
+        replay_target.update(replay_relay_id=replay_relay["id"], replay_relay_name=replay_relay["name"])
     relays = [_get_relay(rid) for rid in dict.fromkeys(body.relay_ids)]
     tid = db.insert("tasks", {
-        "created_at": db.now(), "status": "running", "official_key_id": key["id"],
-        "official_key_name": key["name"], "rounds": body.rounds, "stream_mode": body.stream_mode,
+        "created_at": db.now(), "status": "running", **replay_target,
+        "rounds": body.rounds, "stream_mode": body.stream_mode,
         "models": models, "relay_ids": [r["id"] for r in relays],
     })
     for r in relays:
@@ -369,13 +398,15 @@ def _record_detail(rec_id: int) -> dict:
         raise HTTPException(404, "记录不存在")
     rec["rounds"] = db.query("SELECT * FROM rounds WHERE record_id = ? ORDER BY idx", (rec_id,))
     rec["positive"] = db.one("SELECT * FROM controls WHERE task_id = ? AND model = ?", (rec["task_id"], rec["model"]))
-    rec["task"] = db.one("SELECT id, created_at, official_key_name, rounds, stream_mode FROM tasks WHERE id = ?",
+    rec["task"] = db.one("SELECT id, created_at, official_key_name, replay_mode, replay_relay_id, replay_relay_name, "
+                         "rounds, stream_mode FROM tasks WHERE id = ?",
                          (rec["task_id"],))
     rec["official_requests"] = db.query(
         "SELECT * FROM official_requests WHERE task_id = ? AND model = ? "
         "AND (record_id = ? OR (record_id IS NULL AND stage IN ('positive_mint', 'positive_replay'))) ORDER BY id",
         (rec["task_id"], rec["model"], rec_id),
     )
+    rec["relay_requests"] = db.query("SELECT * FROM relay_requests WHERE record_id = ? ORDER BY id", (rec_id,))
     return rec
 
 

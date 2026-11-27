@@ -50,7 +50,7 @@
     <div class="page-head">
       <div>
         <h1>总览</h1>
-        <p>用官方 API 校验中转站返回的 thinking 签名，识别掺假与模型替换</p>
+        <p>Claude thinking 签名检测</p>
       </div>
       <div class="actions">
         <button class="btn" @click="go('/relays')"><ui-icon name="plus"></ui-icon>添加中转站</button>
@@ -63,7 +63,7 @@
       <a href="#/records?tab=tasks" @click="s.recTab='tasks'">查看进度</a>
     </div>
 
-    <template v-if="s.overview.cards.length && hasKey">
+    <template v-if="s.overview.cards.length">
       <div class="stats">
         <div class="card stat"><div class="label"><ui-icon name="server" :size="14"></ui-icon>中转站</div><div class="value">{{ s.overview.totals.relays }}</div></div>
         <div class="card stat"><div class="label"><ui-icon name="activity" :size="14"></ui-icon>检测次数</div><div class="value">{{ s.overview.totals.records || 0 }}<small>项</small></div></div>
@@ -109,13 +109,7 @@
 
     <div v-else class="card empty">
       <div class="icon-wrap"><ui-icon name="shieldCheck" :size="26"></ui-icon></div>
-      <h3>三步开始检测</h3>
-      <p>先存一个官方 API Key 用来校验签名，再添加要检测的中转站，然后发起检测。</p>
-      <div class="steps" style="max-width:760px;margin:0 auto">
-        <a href="#/keys" class="step" :class="{done: hasKey}"><span class="n">{{ hasKey ? '✓' : 1 }}</span><b>添加官方 Key</b><span>用于回放校验，只保存在本机</span></a>
-        <a href="#/relays" class="step" :class="{done: s.overview.cards.length}"><span class="n">{{ s.overview.cards.length ? '✓' : 2 }}</span><b>添加中转站</b><span>填写 URL 与 Key，可配置模型名映射</span></a>
-        <a href="#/new" class="step"><span class="n">3</span><b>发起检测</b><span>多选中转站和模型，实时查看结果</span></a>
-      </div>
+      <h3>尚未配置中转站</h3>
     </div>
 
     <div class="section-title"><ui-icon name="info" :size="15"></ui-icon>判定说明</div>
@@ -127,13 +121,12 @@
   <!-- ============================================================ new task -->
   <div v-if="s.route.name==='new'" class="page">
     <div class="page-head">
-      <div><h1>发起检测</h1><p>每轮检测：中转站生成 thinking → 追问是否与题目有关 → 回答“是”后官方回放校验</p></div>
+      <div><h1>发起检测</h1></div>
     </div>
 
-    <div v-if="!s.relays.length || !s.keys.length" class="banner warn">
+    <div v-if="!s.relays.length" class="banner warn">
       <ui-icon name="alert"></ui-icon>
-      {{ !s.keys.length ? '还没有官方 Key，无法校验签名。' : '还没有添加中转站。' }}
-      <a :href="!s.keys.length ? '#/keys' : '#/relays'">去添加</a>
+      还没有添加中转站。<a href="#/relays">去添加</a>
     </div>
 
     <div class="new-layout">
@@ -163,7 +156,7 @@
         </div>
 
         <div class="card">
-          <div class="card-head"><div><h3>选择模型</h3><div class="sub">回放时使用官方模型名；中转站上的名字在中转站配置里映射</div></div></div>
+          <div class="card-head"><h3>选择模型</h3></div>
           <div class="card-pad">
             <div class="pick-grid">
               <div v-for="m in s.meta.models" :key="m.id" class="pick" :class="{on: s.newTask.models.includes(m.id)}" @click="toggle(s.newTask.models, m.id)">
@@ -201,10 +194,27 @@
               <span class="hint">流式与非流式可能走不同线路</span>
             </div>
             <div class="field">
-              <label>官方 Key</label>
-              <select class="select" v-model="s.newTask.official_key_id">
+              <label id="replay-mode-label">回放方式</label>
+              <div class="seg" role="group" aria-labelledby="replay-mode-label">
+                <button v-for="(label, mode) in REPLAY_MODE" :key="mode" type="button" :class="{on: s.newTask.replay_mode===mode}"
+                        :aria-pressed="s.newTask.replay_mode===mode" @click="s.newTask.replay_mode=mode">{{ label }}</button>
+              </div>
+            </div>
+            <div v-if="s.newTask.replay_mode==='official'" class="field">
+              <label for="task-official-key">官方 Key</label>
+              <select id="task-official-key" class="select" v-model="s.newTask.official_key_id" :disabled="!s.keys.length">
+                <option :value="null" disabled>请选择官方 Key</option>
                 <option v-for="k in s.keys" :key="k.id" :value="k.id">{{ k.name }}{{ k.is_default ? '（默认）' : '' }}</option>
               </select>
+              <a v-if="!s.keys.length" class="hint" href="#/keys">尚无官方 Key · 去添加</a>
+            </div>
+            <div v-else class="field">
+              <label for="task-replay-relay">回放中转站</label>
+              <select id="task-replay-relay" class="select" v-model="s.newTask.replay_relay_id" :disabled="!s.relays.length">
+                <option :value="null" disabled>请选择回放中转站</option>
+                <option v-for="r in s.relays" :key="r.id" :value="r.id">{{ r.name }} · {{ host(r.base_url) }}</option>
+              </select>
+              <span v-if="s.newTask.relay_ids.includes(s.newTask.replay_relay_id)" class="hint">同站回放不是独立验证。</span>
             </div>
           </div>
         </div>
@@ -215,11 +225,10 @@
         <div class="row" style="align-items:baseline;gap:6px;margin:6px 0 4px"><span class="big">{{ nt.cells }}</span><span class="muted">项</span></div>
         <div class="muted small">{{ s.newTask.relay_ids.length }} 个中转站 × {{ s.newTask.models.length }} 个模型 × {{ s.newTask.rounds }} 轮</div>
         <div class="divider"></div>
-        <div class="line"><span class="muted">官方回放（不含重试）</span><b>≤ {{ nt.official }}</b></div>
-        <div class="line"><span class="muted">中转站请求</span><b>≈ {{ nt.relay }}</b></div>
+        <div class="line"><span class="muted">{{ REPLAY_MODE[s.newTask.replay_mode] }}（不含重试）</span><b>≤ {{ nt.replay }}</b></div>
+        <div class="line"><span class="muted">铸造与追问</span><b>≈ {{ nt.relay }}</b></div>
         <div class="divider"></div>
         <button class="btn primary lg" style="width:100%" :disabled="!canStart" @click="confirmStart"><ui-icon name="play"></ui-icon>开始检测</button>
-        <p class="muted small" style="margin:12px 0 0">追问未确认“是”时跳过官方回放。自动重试另计，花费按实际 usage 统计。</p>
       </div>
     </div>
   </div>
@@ -250,7 +259,7 @@
       </div>
       <div class="progress"><span :style="{width: taskView.pct + '%'}"></span></div>
       <div class="meta-row" style="margin-top:18px">
-        <div><span class="k">官方 Key</span><span class="v">{{ s.task.official_key_name }}</span></div>
+        <div><span class="k">回放来源</span><span class="v">{{ replayLabel(s.task) }}</span></div>
         <div><span class="k">每项轮数</span><span class="v">{{ s.task.rounds }}</span></div>
         <div><span class="k">请求方式</span><span class="v">{{ STREAM_MODE[s.task.stream_mode] }}</span></div>
         <div><span class="k">官方花费</span><span class="v">{{ money(taskView.cost) }}</span></div>
@@ -341,7 +350,7 @@
           <thead><tr><th>任务</th><th>时间</th><th>状态</th><th>模型</th><th>中转站</th><th>结果</th><th></th></tr></thead>
           <tbody>
             <tr v-for="t in s.tasks" :key="t.id" class="click" @click="go('/tasks/' + t.id)">
-              <td><b>#{{ t.id }}</b></td>
+              <td><b>#{{ t.id }}</b><div v-if="t.replay_mode==='relay'" class="muted small">中转站回放</div></td>
               <td class="muted small" style="white-space:nowrap">{{ fmtTime(t.created_at) }}</td>
               <td>
                 <span v-if="t.status==='running'" class="chip run"><span class="spinner" style="width:10px;height:10px"></span>运行中</span>
@@ -389,7 +398,7 @@
       <div><div class="k">中转站地址</div><div class="v mono small">{{ s.record.relay_url }}</div></div>
       <div><div class="k">模型（官方 / 中转站）</div><div class="v small"><span class="mono">{{ s.record.model }}</span><span v-if="s.record.relay_model !== s.record.model" class="muted"> / <span class="mono">{{ s.record.relay_model }}</span></span></div></div>
       <div><div class="k">请求方式</div><div class="v">{{ s.record.stream ? '流式' : '非流式' }}</div></div>
-      <div><div class="k">官方 Key</div><div class="v">{{ s.record.task?.official_key_name || '—' }}</div></div>
+      <div><div class="k">回放来源</div><div class="v">{{ replayLabel(s.record.task) }}</div></div>
       <div><div class="k">轮数</div><div class="v">{{ s.record.rounds.length }}</div></div>
       <div><div class="k">官方花费</div><div class="v">{{ money(s.record.cost_official) }}</div></div>
       <div><div class="k">中转站花费（官方价折算）</div><div class="v">{{ money(s.record.cost_relay) }}</div></div>
@@ -434,27 +443,27 @@
           </div>
           <div class="arrow"><ui-icon name="arrowRight" :size="18"></ui-icon></div>
           <div class="flow-step">
-            <div class="h"><span class="n">3</span>官方回放校验
+            <div class="h"><span class="n">3</span>{{ REPLAY_MODE[s.record.task?.replay_mode || 'official'] }}
               <span class="grow"></span>
               <span v-if="rd.replay.status !== undefined" class="chip" :class="rd.verdict==='pass' ? 'ok' : rd.verdict==='forged' ? 'bad' : 'warn'">HTTP {{ rd.replay.status ?? '—' }}</span>
               <span v-else class="chip">未执行</span></div>
             <template v-if="rd.replay.status !== undefined">
               <dl>
-                <dt>官方模型</dt><dd class="mono">{{ s.record.model }}</dd>
-                <dt>块处理结果</dt><dd>{{ rd.replay.ok ? transText(rd.replay.input_transformations) : '请求被拒绝' }}</dd>
+                <dt>回放模型</dt><dd class="mono">{{ rd.replay.requested_model || s.record.model }}</dd>
+                <dt>块处理结果</dt><dd>{{ rd.replay.ok ? transText(rd.replay.input_transformations) : '回放失败' }}</dd>
                 <dt>耗时</dt><dd>{{ rd.replay.latency_ms ? (rd.replay.latency_ms/1000).toFixed(2) + 's' : '—' }}</dd>
                 <dt>Request ID</dt><dd class="mono">{{ rd.replay.request_id || '—' }}</dd>
               </dl>
               <div v-if="rd.replay.error" class="errbox">{{ rd.replay.error }}</div>
             </template>
-            <p v-else class="muted small" style="margin:0">{{ rd.relevance?.question ? '相关性追问未确认“是”，跳过官方回放。' : '该轮未进行官方回放。' }}</p>
+            <p v-else class="muted small" style="margin:0">该轮未进行回放。</p>
           </div>
         </div>
         <div class="heur" v-if="heurChips(rd.heuristics).length">
           <span v-for="(c,i) in heurChips(rd.heuristics)" :key="i" class="chip" :class="chipCls(c)">{{ c.t }}</span>
         </div>
         <details class="raw">
-          <summary><ui-icon name="chevron" :size="14"></ui-icon>原始数据（中转站首轮 / 相关性追问 / 官方回放）</summary>
+          <summary><ui-icon name="chevron" :size="14"></ui-icon>原始数据（中转站首轮 / 相关性追问 / 回放）</summary>
           <pre class="json">{{ pretty({ mint: rd.mint, relevance: rd.relevance, replay: rd.replay, heuristics: rd.heuristics }) }}</pre>
         </details>
       </div>
@@ -462,25 +471,10 @@
 
     <div class="card upstream-logs">
       <div class="card-head">
-        <div><h3>官方上游请求与响应</h3><div class="sub">记录每轮官方回放，每次重试单独列出；完整内容也会随 JSON 导出。</div></div>
+        <div><h3>上游请求日志</h3><div class="sub">按发送时间列出首轮、相关性追问和回放，每次重试单独记录。鉴权头和 Cookie 已脱敏，日志随 JSON 导出。</div></div>
       </div>
-      <template v-if="s.record.official_requests?.length">
-        <details v-for="req in s.record.official_requests" :key="req.id" class="raw upstream-request">
-          <summary>
-            <ui-icon name="chevron" :size="14" aria-hidden="true"></ui-icon>
-            <span>{{ officialStage(req) }}</span>
-            <span class="chip" :class="req.status_code == null ? 'warn' : req.status_code < 400 ? 'ok' : 'bad'">{{ req.status_code == null ? '未收到响应' : 'HTTP ' + req.status_code }}</span>
-            <span class="muted small">#{{ req.id }} · {{ fmtTime(req.created_at) }}</span>
-          </summary>
-          <div class="upstream-meta mono">{{ req.method }} {{ req.url }}<br>Request ID：{{ req.response_request_id || '—' }}</div>
-          <label class="upstream-format"><input type="checkbox" v-model="req.formatJson">格式化 JSON（取消勾选查看原文）</label>
-          <h4 class="upstream-label">完整请求体</h4>
-          <pre class="json" tabindex="0" aria-label="官方上游完整请求体">{{ prettyBody(req.request_body, req.formatJson) }}</pre>
-          <h4 class="upstream-label">完整响应内容</h4>
-          <pre class="json" tabindex="0" aria-label="官方上游完整响应内容">{{ prettyBody(req.response_body, req.formatJson) }}</pre>
-        </details>
-      </template>
-      <p v-else class="upstream-empty muted">暂无可展示的官方上游请求与响应。更新并重启服务后，新检测会自动记录；历史缺失的完整响应无法补录。</p>
+      <request-log v-for="req in recordLogs" :key="(req.relay_id ? 'relay-' : 'official-') + req.id" :req="req"></request-log>
+      <p v-if="!recordLogs.length" class="upstream-empty muted">暂无请求日志。历史未采集的内容无法补录。</p>
     </div>
   </div>
 
@@ -543,6 +537,7 @@
               </template>
               <span v-else class="chip bad" style="height:auto;padding:3px 9px;white-space:normal">{{ s.keyTests[k.id].error }}</span>
             </div>
+            <request-log v-for="req in s.keyTests[k.id]?.requests" :key="req.id" :req="req"></request-log>
           </div>
           <div class="actions">
             <button class="btn sm" @click="testKey(k)"><ui-icon name="plug" :size="14"></ui-icon>测试</button>
@@ -554,7 +549,7 @@
       </div>
       <div v-else class="empty">
         <div class="icon-wrap"><ui-icon name="key" :size="24"></ui-icon></div>
-        <h3>还没有官方 Key</h3><p>需要一个 Anthropic 官方 API Key（sk-ant-…）来校验签名，它只保存在本机。</p>
+        <h3>还没有官方 Key</h3><p>官方回放需要 Anthropic API Key（sk-ant-…）。</p>
         <button class="btn primary" @click="openKey()"><ui-icon name="plus"></ui-icon>添加官方 Key</button>
       </div>
     </div>
@@ -677,6 +672,7 @@
           </div>
           <div v-else class="errbox">{{ s.modal.result.message.error }}</div>
         </div>
+        <request-log v-for="req in s.modal.result.requests" :key="req.id" :req="req"></request-log>
       </template>
     </div>
     <div class="modal-foot">
@@ -717,7 +713,27 @@
 </div>
 </div>
 
+<template id="request-log-template">
+  <details class="raw upstream-request">
+    <summary>
+      <ui-icon name="chevron" :size="14" aria-hidden="true"></ui-icon>
+      <span>{{ stage }}</span>
+      <span class="chip" :class="req.status_code == null ? 'warn' : req.status_code < 400 ? 'ok' : 'bad'">{{ req.status_code == null ? '未收到响应' : 'HTTP ' + req.status_code }}</span>
+      <span class="muted small">#{{ req.id }} · {{ fmtTime(req.created_at) }}</span>
+    </summary>
+    <div class="upstream-meta mono">{{ req.method }} {{ req.url }}<br>Request ID：{{ req.response_request_id || '—' }}</div>
+    <label class="upstream-format"><input type="checkbox" v-model="formatJson">格式化 JSON 正文</label>
+    <h4 class="upstream-label">请求头（敏感值已隐藏）</h4>
+    <pre class="json" tabindex="0" aria-label="请求头">{{ req.request_headers ?? '未记录' }}</pre>
+    <h4 class="upstream-label">请求体</h4>
+    <pre class="json" tabindex="0" aria-label="请求体">{{ body(req.request_body) }}</pre>
+    <h4 class="upstream-label">响应头（敏感值已隐藏）</h4>
+    <pre class="json" tabindex="0" aria-label="响应头">{{ req.response_headers ?? (req.status_code == null ? '未收到响应' : '未记录') }}</pre>
+    <h4 class="upstream-label">响应体</h4>
+    <pre class="json" tabindex="0" aria-label="响应体">{{ body(req.response_body) }}</pre>
+  </details>
+</template>
 <script src="/static/vendor/vue.global.prod.js"></script>
-<script src="/static/app.js?v=20261105-model-mismatch-1"></script>
+<script src="/static/app.js?v=20261126-request-logs"></script>
 </body>
 </html>

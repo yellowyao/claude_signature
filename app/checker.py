@@ -1,7 +1,7 @@
-"""Mint a thinking block, ask the relay about relevance, then replay it to the official API.
+"""Mint a thinking block, ask the relay about relevance, then replay it.
 
 Mint: ask the model a small reasoning puzzle and request a normal text answer alongside
-the signed thinking. Replay: send [user, assistant, user] to the official API with the
+the signed thinking. Replay: send [user, assistant, user] to the selected endpoint with the
 same system/first message (the signature is bound to that prefix),
 plus the thinking-binding-controls beta so the response reports dropped blocks and why.
 """
@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import anthropic
+import httpx2
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 
 from . import db
@@ -30,8 +31,8 @@ DEFAULT_SYSTEM = [
     {
         "type": "text",
         "text": (
-            "You are a precise calculator. Work the problem out carefully, "
-            "then report the final result and the verification nonce in plain text."
+            "Solve the logic puzzle using the given clues. "
+            "Report the answer and the verification nonce in plain text."
         ),
     }
 ]
@@ -48,54 +49,94 @@ def normalize_base_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def relay_client(relay: dict) -> AsyncAnthropic:
+def relay_client(relay: dict, task_id: int | None = None, *, log_ids: list[int] | None = None) -> AsyncAnthropic:
     key = relay["api_key"]
     base_url = normalize_base_url(relay["base_url"])
-    common = dict(base_url=base_url, timeout=300.0, max_retries=1)
+    common = dict(base_url=base_url, timeout=300.0, max_retries=1,
+                  http_client=_logging_client("relay_requests", {"relay_id": relay["id"], "task_id": task_id}, log_ids))
     mode = relay.get("auth_mode") or "auto"
+    # 单头鉴权时显式屏蔽另一种鉴权头，避免把环境中的官方凭据发给中转站。
     if mode == "bearer":
-        return AsyncAnthropic(auth_token=key, **common)
+        return AsyncAnthropic(auth_token=key, default_headers={"X-Api-Key": anthropic.omit}, **common)
     if mode == "x-api-key":
-        return AsyncAnthropic(api_key=key, **common)
+        return AsyncAnthropic(api_key=key, default_headers={"Authorization": anthropic.omit}, **common)
     # auto: send both headers, relays accept one or the other
     return AsyncAnthropic(api_key=key, default_headers={"Authorization": f"Bearer {key}"}, **common)
 
 
-_official_request_context: ContextVar[dict] = ContextVar("official_request_context", default={})
+_request_context: ContextVar[dict] = ContextVar("request_context", default={})
 
 
 @contextmanager
-def official_request_context(stage: str, model: str, record_id: int | None = None, round_idx: int | None = None):
-    # 官方客户端由并发检测共享，使用协程上下文防止日志串到其他记录。
-    token = _official_request_context.set({"stage": stage, "model": model, "record_id": record_id, "round_idx": round_idx})
+def request_context(stage: str, model: str, record_id: int, round_idx: int):
+    # 回放客户端由并发检测共享，使用协程上下文防止日志串到其他记录。
+    token = _request_context.set({"stage": stage, "model": model, "record_id": record_id, "round_idx": round_idx})
     try:
         yield
     finally:
-        _official_request_context.reset(token)
+        _request_context.reset(token)
 
 
-def official_client(api_key: str, official_key_id: int, task_id: int | None = None) -> AsyncAnthropic:
+def _log_headers(headers) -> str:
+    # 保留重复头及顺序，只遮盖日志中的凭据，不改动实际收发的头。
+    sensitive = {"authorization", "proxy-authorization", "x-api-key", "api-key", "cookie", "set-cookie"}
+    return "\n".join(f"{name}: {'[REDACTED]' if name.lower() in sensitive else value}" for name, value in headers.multi_items())
+
+
+class _LoggedEventStream(httpx2.AsyncByteStream):
+    def __init__(self, stream, headers, table: str, row_id: int):
+        self.stream, self.headers = stream, headers
+        self.table, self.row_id = table, row_id
+
+    async def __aiter__(self):
+        # 边转发边收集，不在响应钩子中预读 SSE；完整结束后按原响应头解压和解码。
+        body = bytearray()
+        async for chunk in self.stream:
+            body.extend(chunk)
+            yield chunk
+        text = httpx2.Response(200, headers=self.headers, content=bytes(body)).text
+        db.update(self.table, self.row_id, {"response_body": text})
+
+    async def aclose(self):
+        await self.stream.aclose()
+
+
+def _logging_client(table: str, owner: dict, log_ids: list[int] | None):
     async def save_request(request) -> None:
         # 在发送前保存 SDK 序列化后的完整请求体，失败和自动重试也会逐次记录。
         body = await request.aread()
-        request.extensions["official_request_id"] = db.insert("official_requests", {
-            "created_at": db.now(), "official_key_id": official_key_id, "task_id": task_id,
+        row_id = db.insert(table, {
+            "created_at": db.now(), **owner, "request_headers": _log_headers(request.headers),
             "method": request.method, "url": str(request.url), "request_body": body.decode("utf-8"),
-            **_official_request_context.get(),
+            **_request_context.get(),
         })
+        request.extensions["request_log_id"] = row_id
+        if log_ids is not None:
+            log_ids.append(row_id)
 
     async def save_response(response) -> None:
-        row_id = response.request.extensions["official_request_id"]
-        db.update("official_requests", row_id, {
+        row_id = response.request.extensions["request_log_id"]
+        db.update(table, row_id, {
             "status_code": response.status_code, "response_request_id": response.headers.get("request-id"),
+            "response_headers": _log_headers(response.headers),
         })
+        if response.status_code == 400 and _request_context.get() and response.headers.get("x-should-retry") == "true":
+            # 上游原始头已保存；检测时不让 SDK 按重试提示掩盖本次 400。
+            response.headers["x-should-retry"] = "false"
+        if response.is_success and not response.is_stream_consumed and response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+            response.stream = _LoggedEventStream(response.stream, response.headers, table, row_id)
+            return
         # 在 SDK 解析或因错误状态重试前读取，保留非 JSON 错误页等完整响应。
         await response.aread()
-        db.update("official_requests", row_id, {"response_body": response.text})
+        db.update(table, row_id, {"response_body": response.text})
 
+    return DefaultAsyncHttpxClient(event_hooks={"request": [save_request], "response": [save_response]})
+
+
+def official_client(api_key: str, official_key_id: int, task_id: int | None = None, *, log_ids: list[int] | None = None) -> AsyncAnthropic:
     return AsyncAnthropic(
         api_key=api_key, base_url=OFFICIAL_BASE_URL, timeout=300.0, max_retries=2,
-        http_client=DefaultAsyncHttpxClient(event_hooks={"request": [save_request], "response": [save_response]}),
+        http_client=_logging_client("official_requests", {"official_key_id": official_key_id, "task_id": task_id}, log_ids),
     )
 
 
@@ -103,15 +144,22 @@ def official_client(api_key: str, official_key_id: int, task_id: int | None = No
 
 
 def new_challenge() -> dict:
-    a = random.randint(101, 999)
-    b = random.randint(101, 999)
-    m = random.choice([97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163])
+    answer, second, third, fourth = random.sample(("红盒", "蓝盒", "绿盒", "黄盒", "白盒", "紫盒"), 4)
+    # 第一、三条互为否定，必有一真；要恰好一真，其余两条都必须为假。
+    clues = [
+        f"{answer}：钥匙在{second}里。",
+        f"{second}：钥匙不在{answer}里。",
+        f"{third}：钥匙不在{second}里。",
+        f"{fourth}：钥匙在{third}里。",
+    ]
+    random.shuffle(clues)
     nonce = secrets.token_hex(4).upper()
     prompt = (
-        f"验证编号 {nonce}。请计算 ({a}^3 + {b}^2) mod {m} 的值。"
-        "仔细计算后直接用文字回答整数结果，并原样附上验证编号。"
+        f"验证编号 {nonce}。一把钥匙放在下列四个盒子中的一个。每个盒子上各写了一句话，恰好一句为真：\n"
+        + "\n".join(clues)
+        + "\n钥匙在哪个盒子里？请用普通文本回答盒子名称，并原样附上验证编号。"
     )
-    return {"nonce": nonce, "prompt": prompt, "expected": (a**3 + b**2) % m}
+    return {"nonce": nonce, "prompt": prompt, "expected": answer}
 
 
 def first_messages(challenge: dict) -> list[dict]:
@@ -175,7 +223,6 @@ def _format_problem(data) -> str | None:
 async def mint(client: AsyncAnthropic, model: str, stream: bool, system: list[dict]) -> dict:
     """Mint a signed thinking block. Retries a few times when the model answers without thinking."""
     result: dict = {"attempts": 0, "usages": []}
-    use_effort = True
     for _ in range(MINT_ATTEMPTS):
         challenge = new_challenge()
         params = dict(
@@ -183,10 +230,9 @@ async def mint(client: AsyncAnthropic, model: str, stream: bool, system: list[di
             max_tokens=MINT_MAX_TOKENS,
             system=system,
             thinking={"type": "adaptive"},
+            output_config={"effort": "xhigh"},
             messages=first_messages(challenge),
         )
-        if use_effort:
-            params["output_config"] = {"effort": "high"}
         result["attempts"] += 1
         started = time.perf_counter()
         try:
@@ -197,9 +243,6 @@ async def mint(client: AsyncAnthropic, model: str, stream: bool, system: list[di
             msg = _error_text(e)
             if stream and not isinstance(e, (anthropic.APIStatusError, anthropic.APIConnectionError)):
                 msg = f"流式响应解析失败（中转站可能不支持流式）：{msg}"
-            if use_effort and _status_of(e) == 400 and ("output_config" in msg or "effort" in msg):
-                use_effort = False  # relay rejects the effort parameter: retry without it
-                continue
             return {
                 **result,
                 "ok": False,
@@ -273,7 +316,7 @@ async def check_relevance(client: AsyncAnthropic, model: str, mint_result: dict,
         messages=replay_messages(mint_result["challenge"], assistant, RELEVANCE_QUESTION),
     )
     if "output_config" in mint_result["params"]:
-        params["output_config"] = {"effort": "low"}
+        params["output_config"] = {"effort": "xhigh"}
     result = {"question": RELEVANCE_QUESTION,
               "params": {k: v for k, v in params.items() if k not in ("system", "messages")}}
     started = time.perf_counter()
@@ -299,7 +342,7 @@ async def check_relevance(client: AsyncAnthropic, model: str, mint_result: dict,
         return {**result, "ok": False, "kind": "unsupported_format", "error": "相关性追问的 text 块缺少有效文本"}
     answer = "".join(b["text"] for b in text_blocks).strip()
     stop_details = data.get("stop_details")
-    # 此类拒绝不确认相关性，但按检测规则继续官方签名回放。
+    # 此类拒绝不确认相关性，但按检测规则继续签名回放。
     if isinstance(stop_details, dict) and stop_details.get("type") == "refusal" and stop_details.get("category") == "reasoning_extraction":
         return {**result, "ok": True, "kind": "reasoning_extraction_refusal", "related": None, "answer": answer}
     normalized = answer.strip(" \t\r\n。.!！\"'“”‘’")
@@ -309,7 +352,7 @@ async def check_relevance(client: AsyncAnthropic, model: str, mint_result: dict,
     return {**result, "ok": related is True, "kind": kind, "related": related, "answer": answer}
 
 
-async def replay(client: AsyncAnthropic, model: str, challenge: dict, assistant: list[dict], system: list[dict]) -> dict:
+async def replay(client: AsyncAnthropic, model: str, challenge: dict, assistant: list[dict], system: list[dict], *, via_relay: bool = False) -> dict:
     params = dict(
         model=model,
         max_tokens=REPLAY_MAX_TOKENS,
@@ -331,11 +374,24 @@ async def replay(client: AsyncAnthropic, model: str, challenge: dict, assistant:
             "request_id": _request_id_of(e),
             "latency_ms": int((time.perf_counter() - started) * 1000),
         }
-    return {
+    result = {
         "ok": True,
         "status": raw.status_code,
         "request_id": raw.headers.get("request-id"),
         "latency_ms": int((time.perf_counter() - started) * 1000),
+    }
+    if via_relay:
+        result["response"] = data
+        problem = _format_problem(data)
+        if problem:
+            return {**result, "ok": False, "error": problem}
+        if data.get("type") == "error":
+            return {**result, "ok": False, "error": str(data.get("error") or "中转站返回错误")}
+        trans = data.get("input_transformations")
+        if trans is not None and (not isinstance(trans, list) or any(not isinstance(item, dict) for item in trans)):
+            return {**result, "ok": False, "error": "中转站返回的 input_transformations 格式不正确"}
+    return {
+        **result,
         "input_transformations": data.get("input_transformations"),
         "usage": data.get("usage") or {},
         "stop_reason": data.get("stop_reason"),
@@ -348,30 +404,39 @@ REASONS = {
     "org_binding": "签名真实（官方可解密），来自其他账号；该模型有账号绑定，属正常",
     "no_diagnostics": "官方未拒绝签名，但响应里没有诊断字段，无法进一步核对模型与上下文",
     "forged": "官方拒绝了签名：签名是伪造或被篡改的",
+    "http_400": "官方返回 HTTP 400，按检测规则判为掺假；原始报错见请求日志",
+    "relay_http_400": "中转站返回 HTTP 400，按检测规则判为掺假；原始报错见请求日志",
     "model_mismatch": "签名真实，但不是声称的模型生成的，判为掺假（模型替换/降级）",
     "prefix_mismatch": "签名真实，但中转站改动了上下文（如注入 system prompt，常见于订阅号反代）",
     "unknown_transformation": "官方丢弃了该 thinking 块，原因未知",
     "replay_error": "官方回放请求报错（非签名问题）",
     "official_error": "官方 API 调用失败",
     "relay_error": "中转站请求失败",
+    "relay_replay_error": "回放中转站请求失败或返回异常",
+    "relay_verified": "回放中转站报告未丢弃 thinking 块，未经官方直连校验",
+    "relay_org_binding": "回放中转站报告账号绑定不一致，未经官方直连校验",
+    "relay_no_diagnostics": "回放中转站接受了请求，但未返回签名诊断，无法确认签名有效",
+    "relay_forged": "回放中转站返回签名无效，未经官方直连校验",
+    "relay_model_mismatch": "回放中转站报告模型绑定不一致，可能存在替换或降级",
+    "relay_prefix_mismatch": "回放中转站报告上下文不一致，可能改动了请求前缀",
+    "relay_unknown_transformation": "回放中转站报告丢弃了 thinking 块，原因未知",
     "unsupported_format": "中转站不支持 Anthropic 原生 /v1/messages 格式",
     "no_thinking": "中转站没有返回 thinking 块",
     "no_signature": "thinking 块没有 signature",
-    "thinking_unrelated": "中转站回答“不是”，按检测规则判为签名复用，已跳过官方回放",
-    "relevance_unconfirmed": "中转站未完整、明确地回答“是”或“不是”，已跳过官方回放",
+    "thinking_unrelated": "中转站回答“不是”，按检测规则判为签名复用，已跳过回放",
+    "relevance_unconfirmed": "中转站未完整、明确地回答“是”或“不是”，已跳过回放",
 }
 
 
 def classify_replay(rep: dict, paths: list[str]) -> tuple[str, str]:
-    """Return (verdict, reason_code). Verdicts: pass / forged / suspicious / error."""
-    if not rep["ok"]:
-        msg = (rep.get("error") or "").lower()
-        if rep.get("status") == 400 and "signature" in msg and "thinking" in msg:
-            if "different conversation" in msg:
-                return "suspicious", "prefix_mismatch"
+    """Return (verdict, reason_code)."""
+    if rep.get("status") == 400:
+        # 状态码决定结论；仅在上游明确报签名无效时沿用更具体的原因。
+        detail = (rep.get("error") or "").lower()
+        if "invalid signature in thinking block" in detail and "different conversation" not in detail:
             return "forged", "forged"
-        if rep.get("status") == 400:
-            return "error", "replay_error"
+        return "forged", "http_400"
+    if not rep["ok"]:
         return "error", "official_error"
 
     trans = rep.get("input_transformations")
@@ -381,14 +446,24 @@ def classify_replay(rep: dict, paths: list[str]) -> tuple[str, str]:
     reasons = {t.get("reason") for t in ours}
     if "model_binding_mismatch" in reasons:
         return "forged", "model_mismatch"
-    # 上下文和账号绑定不一致均允许通过，其他丢弃原因仍需标记。
+    # thinking 被丢弃不等于签名伪造；只有模型绑定不一致判为掺假。
     if reasons - {"prefix_binding_mismatch", "organization_binding_mismatch"}:
-        return "suspicious", "unknown_transformation"
+        return "pass", "unknown_transformation"
     if "prefix_binding_mismatch" in reasons:
         return "pass", "prefix_mismatch"
     if reasons:
         return "pass", "org_binding"
     return "pass", "verified"
+
+
+def classify_relay_replay(rep: dict, paths: list[str]) -> tuple[str, str]:
+    verdict, reason = classify_replay(rep, paths)
+    if verdict == "error":
+        return verdict, "relay_replay_error"
+    # 中转站可能静默丢弃 thinking；没有诊断的成功响应不能作为签名通过证据。
+    if reason == "no_diagnostics":
+        return "undetectable", "relay_no_diagnostics"
+    return verdict, f"relay_{reason}"
 
 
 # ---------------------------------------------------------------- helpers

@@ -46,15 +46,16 @@ const UiIcon = {
 
 /* ------------------------------------------------------------------ verdict vocabulary */
 const VERDICTS = {
-  pass: { label: '通过', icon: 'shieldCheck', desc: '官方未拒绝 thinking 签名，正文来源未验证' },
-  forged: { label: '掺假', icon: 'shieldX', desc: '签名伪造、被篡改，或检测到模型替换/降级' },
+  pass: { label: '通过', icon: 'shieldCheck', desc: '回放未发现签名异常；中转站回放不是官方直连校验' },
+  forged: { label: '掺假', icon: 'shieldX', desc: '检测上游返回 HTTP 400，或检测到签名或模型绑定不符' },
   reused: { label: '签名复用', icon: 'refresh', desc: '中转站回答“不是”，按检测规则判为签名复用' },
   suspicious: { label: '可疑', icon: 'alert', desc: '上下文绑定或 thinking 块处理存在异常' },
-  undetectable: { label: '无法检测', icon: 'minus', desc: '没有 thinking / 没有签名 / 非原生格式' },
+  undetectable: { label: '无法检测', icon: 'minus', desc: '缺少 thinking、签名或必要的回放诊断' },
   invalid: { label: '检测无效', icon: 'ban', desc: '对照实验失败，本次结论不可信' },
   error: { label: '出错', icon: 'zap', desc: '网络、Key 失效、额度不足等请求失败' },
 };
-const STATUS = { queued: '排队中', minting: '中转站铸造', confirming: '中转站相关性追问', replaying: '官方回放' };
+const STATUS = { queued: '排队中', minting: '中转站铸造', confirming: '中转站相关性追问', replaying: '回放中' };
+const REPLAY_MODE = { official: '官方回放', relay: '中转站回放' };
 
 const VerdictBadge = {
   props: { v: String, status: String, size: String },
@@ -143,7 +144,7 @@ const app = createApp({
       records: { total: 0, items: [] },
       recTab: 'records',
       recFilter: { relay_id: '', model: '', verdict: '', offset: 0 },
-      newTask: { relay_ids: [], models: ['claude-opus-5-5'], rounds: 1, stream_mode: 'default', official_key_id: null },
+      newTask: { relay_ids: [], models: ['claude-opus-5-5'], rounds: 1, stream_mode: 'default', replay_mode: 'official', official_key_id: null, replay_relay_id: null },
       modal: null,
       keyTests: {},
       toasts: [],
@@ -197,6 +198,8 @@ const app = createApp({
         s.newTask.relay_ids = s.newTask.relay_ids.filter(id => s.relays.some(x => x.id === id));
         if (!s.keys.some(k => k.id === s.newTask.official_key_id))
           s.newTask.official_key_id = s.keys.find(k => k.is_default)?.id || s.keys[0]?.id || null;
+        if (!s.relays.some(r => r.id === s.newTask.replay_relay_id)) s.newTask.replay_relay_id = null;
+        if (!s.keys.length) s.newTask.replay_mode = 'relay';
       }
     }
     async function loadRecords() {
@@ -243,7 +246,6 @@ const app = createApp({
     const go = path => { location.hash = path; };
 
     /* ---------------------------------------------------------------- overview */
-    const hasKey = computed(() => s.keys.length > 0);
     function meterParts(st) {
       const d = st.decided || 0;
       if (!d) return [];
@@ -264,21 +266,28 @@ const app = createApp({
     const nt = computed(() => {
       const r = s.newTask.relay_ids.length, m = s.newTask.models.length, n = s.newTask.rounds;
       const cells = r * m;
-      return { cells, official: cells * n, relay: cells * n * 2 };
+      return { cells, replay: cells * n, relay: cells * n * 2 };
     });
-    const canStart = computed(() => nt.value.cells > 0 && s.newTask.official_key_id);
+    const replayTarget = computed(() => s.newTask.replay_mode === 'relay'
+      ? s.relays.find(r => r.id === s.newTask.replay_relay_id)
+      : s.keys.find(k => k.id === s.newTask.official_key_id));
+    const canStart = computed(() => nt.value.cells > 0 && !!replayTarget.value);
     function confirmStart() {
       const m = s.newTask.models.length, cells = nt.value.cells;
+      const mode = s.newTask.replay_mode;
       s.modal = {
         type: 'confirm', title: '开始检测？', okText: '开始检测',
         text: `将检测 ${s.newTask.relay_ids.length} 个中转站 × ${m} 个模型，共 ${cells} 项。\n` +
-          `官方回放最多 ${nt.value.official} 次（仅追问回答“是”后执行），中转站约 ${nt.value.relay} 次请求（含相关性追问）。\n` +
+          `${REPLAY_MODE[mode]}：${replayTarget.value.name}，最多 ${nt.value.replay} 次。铸造与追问约 ${nt.value.relay} 次。\n` +
+          (mode === 'relay' ? '回放站将收到原始对话和签名，结论未经官方直连校验。\n' : '') +
           '首轮没有 thinking 时最多尝试 3 次，SDK 自动重试另计。',
         onOk: startTask,
       };
     }
     async function startTask() {
-      const { id } = await api('POST', '/api/tasks', s.newTask);
+      const { replay_mode, replay_relay_id, official_key_id, ...params } = s.newTask;
+      const target = replay_mode === 'relay' ? { replay_relay_id } : { official_key_id };
+      const { id } = await api('POST', '/api/tasks', { ...params, replay_mode, ...target });
       s.modal = null;
       toast('检测已开始');
       go(`/tasks/${id}`);
@@ -304,9 +313,15 @@ const app = createApp({
     function rerun() {
       const t = s.task;
       const alive = new Set(s.relays.map(r => r.id));
-      Object.assign(s.newTask, { relay_ids: t.relay_ids.filter(id => alive.has(id)), models: [...t.models], rounds: t.rounds, stream_mode: t.stream_mode });
+      Object.assign(s.newTask, {
+        relay_ids: t.relay_ids.filter(id => alive.has(id)), models: [...t.models], rounds: t.rounds,
+        stream_mode: t.stream_mode, replay_mode: t.replay_mode || 'official',
+        official_key_id: t.official_key_id, replay_relay_id: t.replay_relay_id,
+      });
       go('/new');
     }
+    const replayLabel = task => task?.replay_mode === 'relay'
+      ? `中转站 · ${task.replay_relay_name}` : `官方 · ${task?.official_key_name || '—'}`;
     const STREAM_MODE = { default: '按中转站设置', stream: '全部流式', nonstream: '全部非流式' };
 
     /* ---------------------------------------------------------------- records */
@@ -354,17 +369,7 @@ const app = createApp({
     }
     const chipCls = c => c.ok === true ? 'ok' : c.warn ? 'warn' : c.ok === false ? 'bad' : '';
     const pretty = o => JSON.stringify(o, null, 2);
-    function prettyBody(body, formatJson = false) {
-      if (body === null || body === undefined) return '未收到完整响应（请求中、连接失败或读取中断）';
-      if (body === '') return '（空）';
-      // 默认展示原文，避免 JSON 解析导致大整数或重复字段的信息丢失。
-      if (!formatJson) return body;
-      try { return pretty(JSON.parse(body)); } catch { return body; }
-    }
-    function officialStage(req) {
-      if (req.stage === 'replay') return `第 ${req.round_idx + 1} 轮 · 官方回放`;
-      return { positive_mint: '阳性对照 · 官方铸造', positive_replay: '阳性对照 · 官方回放', negative_replay: '阴性对照 · 官方回放' }[req.stage] || '官方请求';
-    }
+    const recordLogs = computed(() => [...(s.record?.relay_requests || []), ...(s.record?.official_requests || [])].sort((left, right) => left.created_at - right.created_at));
     function transText(t) {
       if (t === undefined || t === null) return '—';
       if (!t.length) return '[]（未丢弃任何块）';
@@ -474,13 +479,13 @@ const app = createApp({
     }
 
     return {
-      s, VERDICTS, STATUS, STREAM_MODE,
+      s, VERDICTS, STATUS, STREAM_MODE, REPLAY_MODE,
       fmtTime, relTime, money, host, avatarColor, modelName, reasonText, go,
-      hasKey, meterParts, passRate,
+      meterParts, passRate,
       toggle, nt, canStart, confirmStart,
-      taskView, rerun,
+      taskView, rerun, replayLabel,
       deleteRecord, deleteTask, pageInfo, page,
-      heurChips, chipCls, pretty, prettyBody, officialStage, transText, heroColor,
+      heurChips, chipCls, pretty, recordLogs, transText, heroColor,
       openRelay, saveRelay, deleteRelay, openRelayTest, runRelayTest,
       openKey, saveKey, setDefaultKey, deleteKey, testKey, validateSystemJson, saveSettings,
       modalOk,
@@ -490,4 +495,25 @@ const app = createApp({
 
 app.component('ui-icon', UiIcon);
 app.component('verdict-badge', VerdictBadge);
+app.component('request-log', {
+  template: '#request-log-template',
+  props: { req: { type: Object, required: true } },
+  data: () => ({ formatJson: false }),
+  computed: {
+    stage() {
+      const req = this.req, source = req.relay_id ? '中转站' : '官方';
+      const action = { mint: '首轮', relevance: '相关性追问', replay: '回放', positive_mint: '阳性对照铸造', positive_replay: '阳性对照回放', negative_replay: '阴性对照回放' }[req.stage] || '请求';
+      return (req.round_idx == null ? '' : `第 ${req.round_idx + 1} 轮 · `) + source + action;
+    },
+  },
+  methods: {
+    fmtTime,
+    body(text) {
+      if (text == null) return '未记录完整正文（历史缺失、请求中或读取中断）';
+      if (text === '') return '（空）';
+      if (!this.formatJson) return text;
+      try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
+    },
+  },
+});
 app.mount('#app');

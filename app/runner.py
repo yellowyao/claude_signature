@@ -1,4 +1,4 @@
-"""Run relay generation and relevance checks, then official replay for confirmed rounds."""
+"""Run relay generation and relevance checks, then replay for eligible rounds."""
 
 import asyncio
 import logging
@@ -54,47 +54,63 @@ def _replay_summary(rep: dict, verdict: str, reason: str) -> dict:
     return {**rep, "verdict": verdict, "reason": reason}
 
 
+def _relay_failure(result: dict) -> tuple[str, str]:
+    if result.get("status") == 400:
+        return "forged", "relay_http_400"
+    reason = result["kind"]
+    return {"relay_error": "error", "thinking_unrelated": "reused"}.get(reason, "undetectable"), reason
+
+
 async def _run_task(task_id: int) -> None:
     task = db.one("SELECT * FROM tasks WHERE id = ?", (task_id,))
-    key = db.one("SELECT * FROM official_keys WHERE id = ?", (task["official_key_id"],))
-    official = checker.official_client(key["api_key"], key["id"], task_id)
-    official_sem = asyncio.Semaphore(int(db.get_setting("official_concurrency", 3)))
-    system = db.get_setting("system", checker.DEFAULT_SYSTEM)
+    replay_client = None
+    replay_relay = None
     relay_sems: dict[int, asyncio.Semaphore] = {}
 
     try:
+        if task["replay_mode"] == "relay":
+            replay_relay = db.one("SELECT * FROM relays WHERE id = ?", (task["replay_relay_id"],))
+            replay_client = checker.relay_client(replay_relay, task_id)
+            replay_sem = relay_sems[replay_relay["id"]] = asyncio.Semaphore(RELAY_CONCURRENCY)
+        else:
+            key = db.one("SELECT * FROM official_keys WHERE id = ?", (task["official_key_id"],))
+            replay_client = checker.official_client(key["api_key"], key["id"], task_id)
+            replay_sem = asyncio.Semaphore(int(db.get_setting("official_concurrency", 3)))
+        system = db.get_setting("system", checker.DEFAULT_SYSTEM)
         records = db.query("SELECT * FROM records WHERE task_id = ? ORDER BY id", (task_id,))
         cells = []
         for rec in records:
             relay = db.one("SELECT * FROM relays WHERE id = ?", (rec["relay_id"],))
             sem = relay_sems.setdefault(rec["relay_id"], asyncio.Semaphore(RELAY_CONCURRENCY))
-            cells.append(_run_cell(rec, relay, task["rounds"], official, official_sem, sem, system))
+            cells.append(_run_cell(rec, relay, task["rounds"], replay_client, replay_sem, sem, system, replay_relay))
         await asyncio.gather(*cells, return_exceptions=True)
         db.update("tasks", task_id, {"status": "done", "finished_at": db.now()})
     except Exception:  # noqa: BLE001
         log.exception("task %s crashed", task_id)
         db.update("tasks", task_id, {"status": "interrupted", "finished_at": db.now()})
     finally:
-        await official.close()
+        if replay_client is not None:
+            await replay_client.close()
 
 
-async def _run_cell(rec, relay, rounds, official, official_sem, relay_sem, system: list[dict]) -> None:
+async def _run_cell(rec, relay, rounds, replay_client, replay_sem, relay_sem, system: list[dict], replay_relay: dict | None) -> None:
     rid = rec["id"]
     model = rec["model"]
     cost_relay = cost_official = 0.0
     verdicts: list[tuple[str, str]] = []
-    client = checker.relay_client(relay)
+    client = checker.relay_client(relay, rec["task_id"])
     try:
         for i in range(rounds):
             db.update("records", rid, {"status": "minting"})
             async with relay_sem:
-                m = await checker.mint(client, rec["relay_model"], bool(rec["stream"]), system)
+                with checker.request_context("mint", model, rid, i):
+                    m = await checker.mint(client, rec["relay_model"], bool(rec["stream"]), system)
             cost_relay += sum(cost_of(model, u) for u in m.get("usages", []))
             if not m["ok"]:
-                v = "error" if m["kind"] == "relay_error" else "undetectable"
-                verdicts.append((v, m["kind"]))
+                v, reason = _relay_failure(m)
+                verdicts.append((v, reason))
                 db.insert("rounds", {
-                    "record_id": rid, "idx": i, "verdict": v, "reason": m["kind"],
+                    "record_id": rid, "idx": i, "verdict": v, "reason": reason,
                     "mint": _mint_summary(m), "replay": {},
                     "heuristics": checker.heuristics(m, rec["relay_model"]) if m.get("raw") else {},
                 })
@@ -104,11 +120,11 @@ async def _run_cell(rec, relay, rounds, official, official_sem, relay_sem, syste
             assistant = checker.sanitize_content(m["raw"]["content"])
             db.update("records", rid, {"status": "confirming", "cost_relay": cost_relay})
             async with relay_sem:
-                relevance = await checker.check_relevance(client, rec["relay_model"], m, assistant, bool(rec["stream"]), system)
+                with checker.request_context("relevance", model, rid, i):
+                    relevance = await checker.check_relevance(client, rec["relay_model"], m, assistant, bool(rec["stream"]), system)
             cost_relay += cost_of(model, relevance.get("usage"))
             if not relevance["ok"]:
-                reason = relevance["kind"]
-                v = "reused" if reason == "thinking_unrelated" else "error" if reason == "relay_error" else "undetectable"
+                v, reason = _relay_failure(relevance)
                 verdicts.append((v, reason))
                 db.insert("rounds", {
                     "record_id": rid, "idx": i, "verdict": v, "reason": reason,
@@ -119,18 +135,29 @@ async def _run_cell(rec, relay, rounds, official, official_sem, relay_sem, syste
                 continue
 
             db.update("records", rid, {"status": "replaying", "cost_relay": cost_relay})
-            async with official_sem:
-                with checker.official_request_context("replay", model, rid, i):
-                    rep = await checker.replay(official, model, m["challenge"], assistant, system)
-            cost_official += cost_of(model, rep.get("usage"))
-            v, reason = checker.classify_replay(rep, checker.thinking_paths(assistant))
+            paths = checker.thinking_paths(assistant)
+            async with replay_sem:
+                with checker.request_context("replay", model, rid, i):
+                    if replay_relay is not None:
+                        replay_model = replay_relay["model_map"].get(model, model)
+                        rep = await checker.replay(replay_client, replay_model, m["challenge"], assistant, system, via_relay=True)
+                        rep["requested_model"] = replay_model
+                    else:
+                        rep = await checker.replay(replay_client, model, m["challenge"], assistant, system)
+            replay_cost = cost_of(model, rep.get("usage"))
+            if replay_relay is not None:
+                cost_relay += replay_cost
+                v, reason = checker.classify_relay_replay(rep, paths)
+            else:
+                cost_official += replay_cost
+                v, reason = checker.classify_replay(rep, paths)
             verdicts.append((v, reason))
             db.insert("rounds", {
                 "record_id": rid, "idx": i, "verdict": v, "reason": reason,
                 "mint": _mint_summary(m), "relevance": relevance, "replay": _replay_summary(rep, v, reason),
                 "heuristics": checker.heuristics(m, rec["relay_model"]),
             })
-            db.update("records", rid, {"cost_official": cost_official})
+            db.update("records", rid, {"cost_official": cost_official, "cost_relay": cost_relay})
 
         verdict, reason = _aggregate(verdicts)
         db.update("records", rid, {
